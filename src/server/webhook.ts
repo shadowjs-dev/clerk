@@ -5,6 +5,9 @@
  * @packageDocumentation
  */
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
 /**
  * Why a webhook was refused, as {@link WebhookVerificationError.reason}. Logged by the application; it never contains
  * the secret or the body.
@@ -334,7 +337,7 @@ export async function verifyWebhook(
     );
   }
   const bytes = await readBoundedBytes(request, limit);
-  const prefix = new TextEncoder().encode(`${id}.${timestamp}.`);
+  const prefix = TEXT_ENCODER.encode(`${id}.${timestamp}.`);
   const signed = new Uint8Array(prefix.length + bytes.length);
   signed.set(prefix, 0);
   signed.set(bytes, prefix.length);
@@ -349,7 +352,7 @@ export async function verifyWebhook(
   }
   let parsed: unknown;
   try {
-    parsed = parseEvent(new TextDecoder().decode(bytes));
+    parsed = parseEvent(TEXT_DECODER.decode(bytes));
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
     // No `cause`: a JSON.parse message quotes the start of the body, and the body holds users' personal data.
