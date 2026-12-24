@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0
+
+### Security
+
+- Four forged tokens a minute no longer sign out valid users on a server that has not verified a token yet. When the key lookups are spent, the server reads the ids of all of Clerk's keys once per minute. The number of lookups per minute is the same.
+- The id of a key that Clerk withdrew no longer costs a lookup per request.
+
 ## 1.3.0
 
 ### Changed

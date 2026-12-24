@@ -6,7 +6,7 @@ import {
   resolvedLocationAllowed,
 } from "./handshake-check";
 import { type ClerkServerOptions, checkServerOptions } from "./options";
-import { admit } from "./request-guard";
+import { admit, learnKeyIds } from "./request-guard";
 
 /**
  * The three states of a request, as `@clerk/backend` names them. `handshake` asks the server to send
@@ -101,13 +101,24 @@ export async function authenticateRequest(
   options: ClerkServerOptions,
 ): Promise<ServerAuth> {
   const checked = checkServerOptions(options);
-  const admission = admit(request, checked.publishableKey, checked.jwtKey === undefined);
+  const { publishableKey } = checked;
+  const remoteKeys = checked.jwtKey === undefined;
+  const client = () =>
+    createClerkClient({
+      secretKey: checked.secretKey,
+      publishableKey,
+      ...(checked.jwtKey === undefined ? {} : { jwtKey: checked.jwtKey }),
+    });
+  let admission = admit(request, publishableKey, remoteKeys);
+  if (admission.spent === true) {
+    await learnKeyIds(
+      publishableKey,
+      async () => (await client().jwks.getJwks()).keys?.map((key) => key.kid) ?? [],
+    );
+    admission = admit(request, publishableKey, remoteKeys);
+  }
   if (admission.reason !== null) return signedOutAuth(admission.reason);
-  const clerk = createClerkClient({
-    secretKey: checked.secretKey,
-    publishableKey: checked.publishableKey,
-    ...(checked.jwtKey === undefined ? {} : { jwtKey: checked.jwtKey }),
-  });
+  const clerk = client();
   const state = await clerk.authenticateRequest(request, {
     ...(checked.authorizedParties === undefined || checked.authorizedParties === false
       ? {}

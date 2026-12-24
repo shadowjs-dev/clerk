@@ -6,7 +6,8 @@
  * the Backend API when the `kid` is not in its cache. The `kid` is attacker-chosen and the check runs before the
  * signature is known, so a stream of requests with fresh random `kid`s makes the server call Clerk once per
  * request, with the secret key, until Clerk's rate limit answers the real traffic too. Setting `jwtKey` removes
- * the fetch. Without it, this module lets a few unknown `kid`s through per minute (a key rotation needs one) and
+ * the fetch. Without it, this module lets a few unknown `kid`s through per minute (a key rotation needs one). When
+ * they are spent, it reads the key set once itself, so the ids of the real keys are known whoever spent them, and
  * answers the rest as signed out without calling Clerk.
  * @packageDocumentation
  */
@@ -15,7 +16,10 @@
 export const MAX_TOKEN_LENGTH: number = 16 * 1024;
 /** The longest `Cookie` header read, in characters. Servers refuse far less (8 to 32 KiB). */
 export const MAX_COOKIE_HEADER_LENGTH: number = 64 * 1024;
-/** How many distinct unknown key ids one instance may look up in one window. */
+/**
+ * How many key-set lookups unknown key ids can cause for one instance in one window. The last one is the guard's own
+ * (see {@link learnKeyIds}).
+ */
 export const UNKNOWN_KID_BUDGET: number = 4;
 /** The window of the budget, in milliseconds. */
 export const WINDOW_MS: number = 60_000;
@@ -32,13 +36,15 @@ const MAX_INSTANCES = 8;
 
 /** The key ids seen for one instance, and the lookups it spent. All of it is bounded. */
 interface Instance {
-  /** Key ids that verified a signature: Clerk's JWKS has them. */
+  /** Key ids that verified a signature or that the guard read in Clerk's key set. */
   readonly known: Set<string>;
   /** Key ids Clerk's JWKS did not have, with the time the refusal ends. */
   readonly refused: Map<string, number>;
   /** The unknown key ids that spent a lookup in this window. */
   readonly spent: Set<string>;
   windowStart: number;
+  /** The guard's own read of the key set in this window. */
+  read: Promise<void> | undefined;
 }
 
 const instances = new Map<string, Instance>();
@@ -46,18 +52,59 @@ const instances = new Map<string, Instance>();
 function instanceOf(scope: string, now: number): Instance {
   let found = instances.get(scope);
   if (found === undefined) {
-    if (instances.size >= MAX_INSTANCES) {
-      const oldest = instances.keys().next().value;
-      if (oldest !== undefined) instances.delete(oldest);
-    }
-    found = { known: new Set(), refused: new Map(), spent: new Set(), windowStart: now };
+    bound(instances, MAX_INSTANCES);
+    // The window starts below.
+    found = {
+      known: new Set(),
+      refused: new Map(),
+      spent: new Set(),
+      windowStart: 0,
+      read: undefined,
+    };
     instances.set(scope, found);
   }
   if (now - found.windowStart >= WINDOW_MS) {
     found.spent.clear();
     found.windowStart = now;
+    found.read = undefined;
   }
   return found;
+}
+
+/** Makes room for one more entry: the oldest goes when there are `limit`. */
+function bound<K>(table: Map<K, unknown> | Set<K>, limit: number): void {
+  if (table.size < limit) return;
+  for (const oldest of table.keys()) {
+    table.delete(oldest);
+    return;
+  }
+}
+
+function remember(instance: Instance, kid: string): void {
+  if (!instance.known.has(kid)) bound(instance.known, MAX_KNOWN_KIDS);
+  instance.known.add(kid);
+  instance.refused.delete(kid);
+}
+
+/**
+ * Reads the key set for a request that found the lookups spent, so that forged tokens cannot sign out people whose
+ * key id this server has not verified yet. One read per window, shared by the requests that need it; when it fails they
+ * stay refused, with a reason, until the next window.
+ *
+ * @param scope What the key set belongs to (the publishable key).
+ * @param read Fetches the ids of the keys Clerk has.
+ * @returns A promise for the end of the read: the request is then worth a second {@link admit}.
+ * @internal
+ */
+export function learnKeyIds(scope: string, read: () => Promise<readonly string[]>): Promise<void> {
+  const instance = instanceOf(scope, Date.now());
+  instance.read ??= read().then(
+    (kids) => {
+      for (const kid of kids) remember(instance, kid);
+    },
+    () => undefined,
+  );
+  return instance.read;
 }
 
 /** The sizes of the guard's tables, for the test that hits their bounds. @internal */
@@ -130,6 +177,8 @@ function kidOf(token: string): string | undefined {
 export interface Admission {
   /** Non-null when the request is answered as signed out without calling the backend. */
   readonly reason: string | null;
+  /** The lookups are spent: {@link learnKeyIds} may still let the request through. */
+  readonly spent?: boolean;
   /**
    * Reports the outcome, so the guard learns which key ids Clerk knows. `token` is the token that signed the
    * request in, when one did.
@@ -168,14 +217,13 @@ export function admit(request: Request, scope: string, remoteKeys: boolean): Adm
   const now = Date.now();
   const instance = instanceOf(scope, now);
   const unknown = kids.filter((kid) => !instance.known.has(kid));
-  if (unknown.length === 0) return { reason: null, done: NOTHING };
   for (const kid of unknown) {
     const until = instance.refused.get(kid);
     if (until !== undefined && until > now) return { reason: "jwks-lookup-refused", done: NOTHING };
   }
   const fresh = unknown.filter((kid) => !instance.spent.has(kid));
-  if (instance.spent.size + fresh.length > UNKNOWN_KID_BUDGET) {
-    return { reason: "jwks-lookup-refused", done: NOTHING };
+  if (instance.spent.size + fresh.length > UNKNOWN_KID_BUDGET - 1) {
+    return { reason: "jwks-lookup-refused", spent: true, done: NOTHING };
   }
   for (const kid of fresh) instance.spent.add(kid);
   return {
@@ -185,23 +233,15 @@ export function admit(request: Request, scope: string, remoteKeys: boolean): Adm
         // Only a verified signature proves Clerk has the key, and only for the token that was verified: a
         // request may carry other tokens (a cookie next to a bearer) that name any key id they like.
         const kid = token === null ? undefined : kidOf(token);
-        if (kid !== undefined && unknown.includes(kid)) {
-          if (instance.known.size >= MAX_KNOWN_KIDS) {
-            const oldest = instance.known.values().next().value;
-            if (oldest !== undefined) instance.known.delete(oldest);
-          }
-          instance.known.add(kid);
-          instance.refused.delete(kid);
-        }
+        if (kid !== undefined && unknown.includes(kid)) remember(instance, kid);
         return;
       }
-      // With several candidates the backend does not say which one Clerk did not know; refuse none then.
-      const [only] = unknown;
-      if (reason === "jwk-kid-mismatch" && unknown.length === 1 && only !== undefined) {
-        if (instance.refused.size >= MAX_REFUSED_KIDS) {
-          const oldest = instance.refused.keys().next().value;
-          if (oldest !== undefined) instance.refused.delete(oldest);
-        }
+      // With several candidates the backend does not say which one Clerk did not know; refuse none then. A known one is a
+      // key that Clerk withdrew: it would cost a fetch per request if it stayed known.
+      const [only, second] = unknown.length > 0 ? unknown : kids;
+      if (reason === "jwk-kid-mismatch" && only !== undefined && second === undefined) {
+        instance.known.delete(only);
+        bound(instance.refused, MAX_REFUSED_KIDS);
         instance.refused.set(only, Date.now() + REFUSAL_MS);
       }
     },

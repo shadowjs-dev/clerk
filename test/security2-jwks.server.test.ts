@@ -3,6 +3,7 @@ import { authenticateRequest } from "../src/server/authenticate";
 import {
   admit,
   guardSizes,
+  learnKeyIds,
   MAX_TOKEN_LENGTH,
   resetGuard,
   UNKNOWN_KID_BUDGET,
@@ -197,6 +198,67 @@ describe("SEC2-CLERK-4x unknown key ids cannot make the server call Clerk withou
     expect(
       (await authenticateRequest(bearer(withKid("ins_rotated", rotated)), options)).isSignedIn,
     ).toBe(true);
+  });
+
+  it("[SEC2-CLERK-44] forged tokens that spend the lookups of a fresh server do not sign out valid users", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_800_000_000_000);
+    const options = remote();
+    for (let window = 0; window < 3; window += 1) {
+      const before = calls.length;
+      for (let i = 0; i < 40; i += 1)
+        await authenticateRequest(bearer(withKid(`forged_${window}_${i}`, attacker)), options);
+      const auths = await Promise.all(
+        Array.from({ length: 10 }, () => authenticateRequest(bearer(withKid("ins_real")), options)),
+      );
+      expect(auths.map((auth) => auth.reason)).toEqual(Array.from({ length: 10 }, () => null));
+      expect(auths.every((auth) => auth.isSignedIn)).toBe(true);
+      expect(calls.length - before).toBeLessThanOrEqual(UNKNOWN_KID_BUDGET);
+      vi.setSystemTime(Date.now() + WINDOW_MS + 1);
+    }
+  });
+
+  it("[SEC2-CLERK-45] the guard's own read is shared, happens once per window, and is tried again in the next when Clerk is down", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_800_000_000_000);
+    let reads = 0;
+    const down = (): Promise<string[]> => {
+      reads += 1;
+      return Promise.reject(new Error("503"));
+    };
+    const up = async (): Promise<string[]> => {
+      reads += 1;
+      return ["ins_real"];
+    };
+    await Promise.all([learnKeyIds("pk", down), learnKeyIds("pk", down)]);
+    await learnKeyIds("pk", up);
+    expect(reads).toBe(1);
+    expect(guardSizes().known).toBe(0);
+    vi.setSystemTime(Date.now() + WINDOW_MS);
+    await learnKeyIds("pk", up);
+    await learnKeyIds("pk", up);
+    expect(reads).toBe(2);
+    expect(guardSizes().known).toBe(1);
+    vi.setSystemTime(Date.now() + WINDOW_MS);
+    await learnKeyIds("pk", async () => Array.from({ length: 50 }, (_, i) => `kid_${i}`));
+    expect(guardSizes().known).toBe(16);
+  });
+
+  it("[SEC2-CLERK-46] the id of a key that Clerk withdrew does not cost a fetch per request", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_800_000_000_000);
+    const options = remote();
+    expect((await authenticateRequest(bearer(withKid("ins_real")), options)).isSignedIn).toBe(true);
+    const next = makeKeys("ins_next");
+    jwks = () => ({ keys: [next.jwk] });
+    // The backend keeps a key set for five minutes.
+    vi.setSystemTime(Date.now() + 5 * WINDOW_MS + 1);
+    const before = calls.length;
+    for (let i = 0; i < 20; i += 1) {
+      const auth = await authenticateRequest(bearer(withKid("ins_real")), options);
+      expect(auth.isSignedIn).toBe(false);
+    }
+    expect(calls.length - before).toBeLessThanOrEqual(2);
   });
 
   it("[SEC2-CLERK-41] a request that names an unknown key id in a cookie while its bearer token is valid cannot make that key id known", async () => {
